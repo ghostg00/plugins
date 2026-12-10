@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import zlib from "node:zlib"
-import { CONTEXT, INPUT_BUDGET, heldFrom, offeredOf, textCalls, agyEnv, askingApproval, waitingOnUser, promptKind, choicesOf, questionsOf, questionText, answersOf, optionFor, saysYes, declinedNote, disabledNotice, noticeFailure, contextOf, continued, seedSteps, answerOf, finalOf, attached, attachmentPaste, attachmentPastes, PASTE_LINES, bareText, carriedOn, changedInstructions, chatKey, droppedBlocks, evictedKeys, keptReplies, keptRows, matchesReply, matchesRows, movedBlocks, matchFields, matchRecord, sameTextUpToMasking, systemChange, closeSpares, handle, homeOfAuth, mcpConfig, modelEntry, noToolsHelper, oldMagpie, parkTimeout, parseModels, pastedPaths, promptOf, screenTail, settled, settleHome, tokenFile, turnOf, turnTimeout, writeMedia } from "./index.mjs"
+import { CONTEXT, INPUT_BUDGET, heldFrom, offeredOf, textCalls, agyEnv, askingApproval, waitingOnUser, promptKind, choicesOf, questionsOf, questionText, answersOf, optionFor, saysYes, declinedNote, disabledNotice, noticeFailure, contextOf, continued, seedSteps, answerOf, finalOf, attached, attachmentPaste, attachmentPastes, PASTE_LINES, bareText, carriedOn, changedInstructions, chatKey, droppedBlocks, evictedKeys, keptReplies, keptRows, matchesReply, matchesRows, movedBlocks, matchFields, matchRecord, sameTextUpToMasking, systemChange, closeSpares, handle, homeOfAuth, maxParked, mcpConfig, modelEntry, noToolsHelper, oldMagpie, park, parkTimeout, parseModels, pastedPaths, promptOf, screenTail, settled, settleHome, takeParked, tokenFile, turnOf, turnTimeout, writeMedia } from "./index.mjs"
 import { callsAfter, lastStep, liveReply, liveText, modelStepStatus, replyOf, stepOf } from "./live.mjs"
 import { agyModelOf, effortOf, foldModels } from "./efforts.mjs"
 import { chunks, EXPERIMENTS, EXPERIMENTS_FAILED, experimented, resumed, workspaceUri, writeConversation } from "./seed.mjs"
@@ -30,10 +30,41 @@ const withEnv = (vars, f) => {
 }
 
 test("a model step's deadline defaults to 15 minutes, and a tool's wait to an hour", () => {
-  withEnv({ AGY_TUI_TURN_TIMEOUT_MS: undefined, AGY_TUI_PARK_TIMEOUT_MS: undefined }, () => {
+  withEnv({ AGY_TUI_TURN_TIMEOUT_MS: undefined, AGY_TUI_PARK_TIMEOUT_MS: undefined, AGY_TUI_MAX_PARKED: undefined }, () => {
     expect(turnTimeout()).toBe(15 * 60_000)
     // a sub-agent's task past 15 minutes keeps its conversation, and its cache
     expect(parkTimeout()).toBe(60 * 60_000)
+    expect(maxParked()).toBe(32)
+  })
+})
+
+test("AGY_TUI_MAX_PARKED configures the parked cap and park() evicts the oldest idle turn instead of throwing 503", () => {
+  const closed = []
+  const makeTurn = (name) => ({ home: "/tmp/h", scope: "s", close() { closed.push(name) } })
+  withEnv({ AGY_TUI_MAX_PARKED: "2", AGY_TUI_PARK_TIMEOUT_MS: "60000" }, () => {
+    expect(maxParked()).toBe(2)
+    const t1 = makeTurn("t1")
+    const t2 = makeTurn("t2")
+    const t3 = makeTurn("t3")
+    const t2dup = makeTurn("t2dup")
+    try {
+      park([{ id: "c1" }], t1)
+      park([{ id: "c2" }], t2)
+      // At capacity (2): parking t3 evicts oldest (t1) and closes it cleanly
+      park([{ id: "c3" }], t3)
+      expect(closed).toEqual(["t1"])
+      expect(t1.parkedKey).toBeUndefined()
+      expect(t2.parkedKey).toBeDefined()
+      expect(t3.parkedKey).toBeDefined()
+      // Re-parking same call id replaces cleanly without throwing 503
+      park([{ id: "c2" }], t2dup)
+      expect(closed).toEqual(["t1", "t2"])
+      expect(t2dup.parkedKey).toBeDefined()
+    } finally {
+      for (const t of [t1, t2, t3, t2dup]) {
+        if (t.parkedKey) takeParked(t.parkedKey)
+      }
+    }
   })
 })
 

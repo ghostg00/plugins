@@ -119,8 +119,15 @@ const DEFAULT_TIMEOUT_MS = 15 * 60_000
 // TTL); a result later than that finds the cache gone either way, so the
 // agy held for it (about 110 MB idle) would buy nothing.
 const PARK_DEFAULT_MS = 60 * 60_000
-// Reject new tool waits at capacity without evicting someone else's turn.
-const MAX_PARKED = 32
+// Default parked tool-call wait cap; override via AGY_TUI_MAX_PARKED.
+// At capacity, park() evicts the oldest idle waiting turn instead of failing
+// an active turn with 503.
+const MAX_PARKED_DEFAULT = 32
+
+export function maxParked() {
+  const n = Number(process.env.AGY_TUI_MAX_PARKED)
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : MAX_PARKED_DEFAULT
+}
 // how long a response's end waits for agy to write its calls' token counts
 const USAGE_POLL_MS = 100
 const USAGE_TRIES = 15
@@ -1984,7 +1991,7 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
         if (!found?.id) look()
         batch = toolBatchOf(brain, found?.id, batchStep)
         if (batch && batch.calls.includes(identity(first))) {
-          if (!parallel || batch.calls.length > MAX_PARKED || batch.calls.length === 1) break
+          if (!parallel || batch.calls.length > maxParked() || batch.calls.length === 1) break
           const queued = [first, ...stops.slice(0, batch.calls.length - 1).map((s) => s.call)]
           if (queued.length === batch.calls.length && queued.every(Boolean) &&
             JSON.stringify(queued.map(identity).sort()) === JSON.stringify([...batch.calls].sort())) {
@@ -2187,12 +2194,19 @@ function parkedKey(home, scope, id) {
   return JSON.stringify([home, scope, id])
 }
 
-function park(calls, turn) {
+export function park(calls, turn) {
   const ids = calls.map((call) => call.id)
   const key = parkedKey(turn.home, turn.scope, ids[0])
-  if (parked.size >= MAX_PARKED || parked.has(key)) {
-    turn.close()
-    throw new Failure(503, "agy-tui cannot accept another waiting tool call")
+  const cap = maxParked()
+  if (parked.has(key)) {
+    const prev = takeParked(key)
+    prev?.turn?.close?.()
+  }
+  while (parked.size >= cap) {
+    const oldest = parked.keys().next().value
+    if (oldest === undefined) break
+    const evicted = takeParked(oldest)
+    evicted?.turn?.close?.()
   }
   const timer = setTimeout(() => {
     if (parked.get(key)?.turn !== turn) return
@@ -2316,7 +2330,7 @@ function traceToolContinuation(request, outcome, reason, conversation) {
   }
 }
 
-function takeParked(key) {
+export function takeParked(key) {
   const p = parked.get(key)
   if (!p) return null
   parked.delete(key)
