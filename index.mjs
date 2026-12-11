@@ -8,7 +8,7 @@ import { startLogin } from "./login.mjs"
 import { writeDefaultAgentFiles } from "./default-agent.mjs"
 import { agyHasUsageSubcommand, agyTooOld, MIN_AGY_VERSION, oldAgyError, USAGE_SUBCOMMAND_AGY_VERSION } from "./agy-version.mjs"
 import { conversationDb, conversationWorkspace, liveReply, callsAfter, usageOf, lastStep, modelStepStatus } from "./live.mjs"
-import { canSeed, chunks, experimented, mendStores, pruneSummaryStore, resumed, turnLog, writeConversation } from "./seed.mjs"
+import { canSeed, chunks, experimented, mendStores, pruneSummaryStore, pruneSummaryStoreOffThread, resumed, turnLog, writeConversation } from "./seed.mjs"
 import { RENEWAL_STALLED, stalledRenewal } from "./renewal.mjs"
 import { MAX_SNAPSHOTS, dropSnapshot, dropStage, hasSnapshot, putBack, stageSnapshot, sweepSnapshots, takeSnapshot } from "./snapshot.mjs"
 import { mcpToolsOf, unfit } from "./tools.mjs"
@@ -64,7 +64,7 @@ const leaving = (p) => {
 // spares' too
 export async function settled() {
   await closeSpares()
-  while (going.size) await Promise.allSettled([...going])
+  while (going.size || pruning.size) await Promise.allSettled([...going, ...pruning.values()])
 }
 
 export const READY = "? for shortcuts"
@@ -876,6 +876,7 @@ export function seedOf(home, messages) {
   if (!canSeed()) return null
   const { steps, prompt, media } = seedSteps(messages)
   const id = writeConversation(home, steps)
+  if (id) made.add(id)
   return id ? { id, prompt, media, seeded: true } : null
 }
 
@@ -964,6 +965,13 @@ export function attached(screen) {
 // ---- one turn in agy's TUI
 
 const claimed = new Set()
+// made is the conversations this process's own turns created (new turns or
+// seeded stores, never resumed ones): sweepHome forgets one of them ORPHAN_MS
+// after its last write once no list has it and no agy here holds it. Any other
+// id may belong to another magpie process on the same account home (in its own
+// memory after this process saved over KEPT_FILE, or held by its waiting agy up
+// to PARK_DEFAULT_MS) and is forgotten only past KEEP_MS.
+const made = new Set()
 // holding is how many agys have each conversation open, and requests on
 // their way to one (carriedOn's claim, until its agy has it): a
 // conversation is put back as it was (restored) only when none has it
@@ -972,7 +980,7 @@ const holding = new Map()
 // still held them open; once the last hold releases, forget() runs unless the
 // conversation was kept again in the meantime.
 const pendingForget = new Map()
-function hold(id) {
+export function hold(id) {
   if (!id) return () => {}
   holding.set(id, (holding.get(id) ?? 0) + 1)
   let held = true
@@ -1540,6 +1548,16 @@ function spareKey({ agy, home, model, tools, helper, conversation, scope = "" })
   return sha(JSON.stringify([agy, home, model ?? "", tools, helper ?? "", conversation ?? "", scope]))
 }
 
+// fitOf is what an agy was started with that a request has to ask the same
+// of to go on in it, as spareKey has them: the model at its level, and the
+// tools. A parked turn goes on only for a request that fits it; another
+// model, level or set of tools (including a tool list that grew mid-turn,
+// since the parked agy cannot call newly added tools) closes the parked
+// turn and replays in a fresh agy.
+export function fitOf(model, tools) {
+  return sha(JSON.stringify([model ?? "", tools ?? []]))
+}
+
 async function takeSpare(key) {
   const s = spares.get(key)
   if (!s) {
@@ -1729,6 +1747,7 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
     found = answerOf(brain, before, prompt, found?.id, from, owns) ?? (from ? { id: from.id, answer: "" } : null)
     if (found?.id) {
       claimed.add(found.id)
+      if (found.id !== from?.id) made.add(found.id)
       opened(found.id)
     }
   }
@@ -2151,6 +2170,8 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
       live,
       home,
       scope,
+      // the model and tools its agy runs with (fitOf)
+      fit: fitOf(model, tools),
       // the request's chat, which the conversation is kept under once the
       // turn answers (handle gives each request's that goes on with it)
       messages: req.messages ?? null,
@@ -2387,18 +2408,44 @@ export function park(calls, turn) {
   turn.parkedKey = key
 }
 
-// The gateway can append reminders or tool images as user messages.
-const NOTE_ROLES = new Set(["user", "system", "developer"])
+// The gateway can append reminders or tool images as user messages; a
+// client can put messages of its own after a call's result too, an
+// assistant's among them (one without calls).
+const NOTE_ROLES = new Set(["user", "system", "developer", "assistant"])
 
-export function resultOf(messages) {
+// resultOf is the result a request brings for the chat's newest calls, and
+// the messages after it ({ tool, notes, at: the calls' message's index }),
+// or null. After the results come the gateway's notes, or a client's own
+// messages: Alma ends its turn on a call (AttemptCompletion) and sends its
+// result with the user's next messages, and its own replies among them.
+// When call-less assistant messages follow the result, the request is only
+// treated as a tool continuation when `isParked(results, at)` confirms an
+// alive parked turn is waiting on those calls, so an ordinary follow-up
+// after a completed tool turn (call -> result -> model's answer -> user)
+// returns null and is not traced as a tool continuation.
+export function resultOf(messages, isParked) {
   if (!Array.isArray(messages)) return null
   const assistant = messages.findLastIndex((m) => m?.role === "assistant")
   const start = assistant < 0 ? messages.findLastIndex((m) => m?.role !== "tool") : assistant
   const [tool, ...notes] = messages.slice(start + 1)
-  if (tool?.role !== "tool") return null
-  const calls = messages[assistant]?.tool_calls
-  if (Array.isArray(calls) && !calls.some((call) => call?.id === tool.tool_call_id)) return null
-  return { tool, notes }
+  if (tool?.role === "tool") {
+    const calls = messages[assistant]?.tool_calls
+    if (Array.isArray(calls) && !calls.some((call) => call?.id === tool.tool_call_id)) return null
+    return { tool, notes, at: assistant }
+  }
+  // the newest calls' results, then the client's own messages (including
+  // call-less assistant messages), none a call or a result: require a live
+  // parked entry for those calls before treating it as a continuation
+  if (typeof isParked !== "function") return null
+  const at = messages.findLastIndex((m) => m?.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+  const result = messages[at + 1]
+  if (at < 0 || result?.role !== "tool" || !messages[at].tool_calls.some((call) => call?.id === result.tool_call_id)) return null
+  const after = messages.slice(at + 2)
+  const first = after.findIndex((m) => m?.role !== "tool")
+  if (first >= 0 && after.slice(first).some((m) => m?.role === "tool")) return null
+  const results = [result, ...(first < 0 ? after : after.slice(0, first))]
+  if (!isParked(results, at)) return null
+  return { tool: result, notes: after, at }
 }
 
 // A parked turn holds agy's live history up to its waiting tool call; if the
@@ -2410,9 +2457,10 @@ export function resultOf(messages) {
 // after a tool result, masking drift, and (with AGY_TUI_CARRY_SYSTEM_DIFF=1)
 // small instruction changes carry on via rowsMatched (inserted: false), with
 // any instruction diff appended to `changes` only on match.
-export function parkedPrefixMatches(waitingMessages, messages, changes = []) {
+export function parkedPrefixMatches(waitingMessages, messages, changes = [], at = -1) {
   if (!Array.isArray(waitingMessages) || !Array.isArray(messages)) return true
-  const assistant = messages.findLastIndex((m) => m?.role === "assistant")
+  // the message with the waiting calls: resultOf's, or the newest assistant's
+  const assistant = at >= 0 ? at : messages.findLastIndex((m) => m?.role === "assistant")
   if (assistant < 0) return false
   const prefix = messages.slice(0, assistant)
   const prefixKey = chatKey(prefix)
@@ -2442,9 +2490,9 @@ export function parkedPrefixMatches(waitingMessages, messages, changes = []) {
 // such a cut is all that changed: the pending assistant row has exactly
 // the parked calls (ids, names, arguments), and the chat before it is
 // the parked one with one run of messages cut down (cutEarlierHistory).
-export function parkedHistoryCut(waitingMessages, messages, calls) {
+export function parkedHistoryCut(waitingMessages, messages, calls, at = -1) {
   if (!Array.isArray(waitingMessages) || !Array.isArray(messages) || !Array.isArray(calls) || !calls.length) return false
-  const assistant = messages.findLastIndex((m) => m?.role === "assistant")
+  const assistant = at >= 0 ? at : messages.findLastIndex((m) => m?.role === "assistant")
   if (assistant < 0) return false
   const asked = Array.isArray(messages[assistant].tool_calls) ? messages[assistant].tool_calls : []
   const callKey = (id, name, args) => JSON.stringify([id ?? "", name ?? "", canonical(args)])
@@ -2537,9 +2585,9 @@ export function normalizeCallIds(messages) {
 // the exact same pending calls (name + canonical args in order) and an
 // unchanged conversation prefix (up to rotated synthetic call ids).
 // Ambiguous matches return null and fall back to replay.
-export function findParkedByCall(home, scope, messages, results) {
+export function findParkedByCall(home, scope, messages, results, at = -1) {
   if (!Array.isArray(messages) || !Array.isArray(results) || !results.length) return null
-  const assistant = messages.findLastIndex((m) => m?.role === "assistant")
+  const assistant = at >= 0 ? at : messages.findLastIndex((m) => m?.role === "assistant")
   if (assistant < 0) return null
   const asked = Array.isArray(messages[assistant]?.tool_calls) ? messages[assistant].tool_calls : []
   if (!asked.length || asked.length !== results.length) return null
@@ -2568,7 +2616,7 @@ export function findParkedByCall(home, scope, messages, results) {
     if (!Array.isArray(entry.calls) || entry.calls.length !== asked.length) continue
     if (entry.calls.some((c, i) => sig(c?.name, c?.arguments ?? {}) !== askedSigs[i])) continue
     const changes = []
-    if (!parkedPrefixMatches(normalizeCallIds(turn.messages), normMessages, changes)) continue
+    if (!parkedPrefixMatches(normalizeCallIds(turn.messages), normMessages, changes, at)) continue
     if (hit) return null
     const idMap = new Map()
     for (let i = 0; i < asked.length; i++) idMap.set(asked[i].id, entry.ids[i])
@@ -2664,7 +2712,8 @@ export function resultContent(tool, notes = []) {
   if (!notes.length) return content
   const blocks = [...contentBlocks(content)]
   for (const message of notes) {
-    if (!NOTE_ROLES.has(message?.role) || (typeof message.content !== "string" && !Array.isArray(message.content))) {
+    // an assistant's with calls would be a step of its own
+    if (!NOTE_ROLES.has(message?.role) || message.tool_calls?.length || (typeof message.content !== "string" && !Array.isArray(message.content))) {
       throw new Failure(400, "the tool result is followed by messages that need a new turn")
     }
     const role = message.role[0].toUpperCase() + message.role.slice(1)
@@ -2678,6 +2727,7 @@ export function resultContent(tool, notes = []) {
 function forget(brain, id) {
   if (!CONVERSATION_ID.test(String(id ?? ""))) return
   claimed.delete(id)
+  made.delete(id)
   if (process.env.AGY_TUI_KEEP) return
   fs.rmSync(path.join(brain, id), { recursive: true, force: true })
   const conv = path.join(path.dirname(brain), "conversations")
@@ -2760,7 +2810,13 @@ const KEPT_FILE = "agy-tui-conversations.json"
 const CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const keptByHome = new Map()
 const sweptAt = new Map()
+const timerSweptAt = new Map()
 const compactedAt = new Map()
+// summaryDirty tracks homes where pruneSummaryStore deleted rows since the
+// last compact, so daily FTS5 optimize runs only when rows were removed.
+const summaryDirty = new Set()
+// pruning tracks an in-flight off-thread summary-DB prune per home.
+const pruning = new Map()
 let sweepTimer = null
 const sha = (s) => createHash("sha256").update(s).digest("hex")
 const brainOf = (home) => path.join(home, ".gemini", "antigravity-cli", "brain")
@@ -2821,8 +2877,10 @@ const replyKey = (c) => sha(replyText(c))
 // model (systemChange); the answer the same, or the same but for masking,
 // or (an operator's choice, AGY_TUI_STRIP_REPLY_TAGS) without its trailing
 // blocks of the tags named. Nothing added to a message but its instructions
-// is ever forgiven, nor anything taken out that isn't such a block, and
-// nothing of any client's own is named here: only the shapes of blocks.
+// is ever forgiven, nor anything taken out that isn't such a block (but,
+// an operator's choice, AGY_TUI_CARRY_DROPPED_LINES, whole lines of a last
+// turn's user message: droppedLines), and nothing of any client's own is
+// named here: only the shapes of blocks and lines.
 // Only the list in memory has the words to tell (keptRows), and only so
 // many. The list on disk has hashes alone (matchRecord), each
 // message's, and for each of the last turn's user and tool messages the
@@ -3167,10 +3225,38 @@ export function movedBlocks(expected, actual) {
 function droppedContent(e, a, role) {
   if (sameContentUpToMasking(e, a)) return true
   const user = role === "user"
-  const dropped = (x, y) => droppedBlocks(x, y) || (user && movedBlocks(x, y))
+  const dropped = (x, y) => droppedBlocks(x, y) || (user && (movedBlocks(x, y) || (droppingLines() && droppedLines(x, y))))
   if (typeof e === "string") return dropped(e, a)
   return Array.isArray(e) && Array.isArray(a) && e.length === a.length && e.every((p, i) =>
     typeof p === "string" ? typeof a[i] === "string" && (sameTextUpToMasking(p, a[i]) || dropped(p, a[i])) : JSON.stringify(p) === JSON.stringify(a[i]))
+}
+
+// A client can also add words of its own to its newest user message for
+// that turn alone, written as no block that closes itself (Alma's "[How to
+// talk here] …" and "[Main conversation] …" paragraphs), and send the
+// message without them after. With AGY_TUI_CARRY_DROPPED_LINES=1 (an
+// operator's choice, off by default) a last turn's user message the client
+// sends back with whole lines taken out still carries the conversation on:
+// every line it has is one it had, in the same order, word for word, so
+// nothing is put in or changed, and the model, which read the lines
+// taken out before it answered, keeps them. Words only the list in memory
+// has (keptRows); after a restart, as any partial change, a new
+// conversation.
+const droppingLines = () => process.env.AGY_TUI_CARRY_DROPPED_LINES === "1"
+
+// whether actual is expected with whole lines taken out, the rest of its
+// lines in order and as they were
+export function droppedLines(expected, actual) {
+  if (typeof expected !== "string" || typeof actual !== "string" || expected === actual) return false
+  // a message with nothing left is no lines kept: "" splits to one
+  // empty line, which any blank line of the original would match
+  if (!actual.trim()) return false
+  const e = expected.split("\n")
+  const a = actual.split("\n")
+  if (a.length >= e.length) return false
+  let k = 0
+  for (const line of e) if (k < a.length && line === a[k]) k++
+  return k === a.length
 }
 
 // where a chat's last turn starts: after its last answer (an assistant
@@ -3257,7 +3343,10 @@ export function keptRows(messages, replies) {
   const rowMax = textMax("AGY_TUI_ROW_TEXT_MAX", ROW_TEXT_MAX)
   const fits = (n) => n <= rowMax && n <= budget && ((budget -= n), true)
   const texts = new Array(rows.length).fill(null)
-  for (let i = turn; i < rows.length; i++) if (fits(JSON.stringify(rows[i]).length)) texts[i] = rows[i]
+  // newest first: a chat whose every turn ended on a call has its last
+  // turn from its first message, and its newest message is the one a
+  // next request is matched on (AGY_TUI_CARRY_DROPPED_LINES)
+  for (let i = rows.length - 1; i >= turn; i--) if (fits(JSON.stringify(rows[i]).length)) texts[i] = rows[i]
   if (systemDiff()) for (let i = 0; i < turn; i++) if (rows[i][0] === "system" && fits(JSON.stringify(rows[i]).length)) texts[i] = rows[i]
   const answers = [...new Set(replies.filter(Boolean).map(replyText))].filter((r) => fits(r.length))
   for (let i = turn - 1; i >= 0; i--) if (texts[i] == null && fits(JSON.stringify(rows[i]).length)) texts[i] = rows[i]
@@ -3388,7 +3477,7 @@ export function matchFields(e) {
   }
 }
 
-function saveKept(home, list) {
+export function saveKept(home, list) {
   const file = path.join(home, KEPT_FILE)
   const tmp = `${file}.${process.pid}.tmp`
   try {
@@ -3402,12 +3491,12 @@ function saveKept(home, list) {
 // dropKept ends a kept conversation, taken off the list: its snapshot, and
 // once its turn's agy has gone, its spare, then its files, unless another
 // on the list has them (a lent checkpoint and the turn that went on from
-// it) or an agy has it open
-function dropKept(home, list, e) {
+// it) or an agy has it open (which forgets them once the last hold releases)
+export function dropKept(home, list, e) {
   if (e.lent) dropSnapshot(home, e.id)
   const spare = e.spare
   e.spare = null
-  leaving(Promise.resolve(e.ready).then(() => (spare ? dropSpare(spare) : null)).then(() => {
+  return leaving(Promise.resolve(e.ready).then(() => (spare ? dropSpare(spare) : null)).then(() => {
     if ([...list.values()].some((o) => o.id === e.id)) return
     if (holding.has(e.id)) { pendingForget.set(e.id, home); return }
     forget(brainOf(home), e.id)
@@ -3420,16 +3509,15 @@ function ensureSweepTimer() {
     for (const [home, list] of keptByHome) {
       try {
         if (prune(home, list)) saveKept(home, list)
-        sweepHome(home, list, { fromTimer: true })
+        sweepHome(home, list, { fromTimer: true, force: true, offThread: true })
       } catch {}
     }
   }, SWEEP_INTERVAL_MS)
   sweepTimer.unref?.()
 }
 
-// readKeptIdsFromDisk re-reads agy-tui-conversations.json so a periodic sweep
-// never treats conversations kept by another magpie process sharing the same
-// account home as orphans.
+// readKeptIdsFromDisk re-reads agy-tui-conversations.json: the ids another
+// magpie process on the same account home kept when it last wrote the file.
 function readKeptIdsFromDisk(home, now) {
   const out = new Set()
   let saved = null
@@ -3443,17 +3531,24 @@ function readKeptIdsFromDisk(home, now) {
   return out
 }
 
-// sweepHome reclaims disk space in an account's home: orphan conversations not
-// on any kept list (in-memory or on disk) and not currently held open (older
-// than ORPHAN_MS), and agy logs older than LOG_KEEP_MS (24h). Stale snapshot
-// cleanup and cache JSON pruning run only at init (init: true) so an in-flight
-// snapshot restore or live agy cache write is never raced. SQLite summary-DB
-// pruning runs only off the request path (fromTimer: true), with FTS5 optimize
-// + VACUUM gated to at most once per home per COMPACT_INTERVAL_MS (24h).
-export function sweepHome(home, list = keptOf(home), { now = Date.now(), force = false, init = false, fromTimer = false, vacuumMinBytes } = {}) {
-  if (process.env.AGY_TUI_KEEP) return { orphans: 0, logs: 0, summaries: 0, vacuumed: false }
-  if (!force && !init && now - (sweptAt.get(home) ?? 0) < SWEEP_INTERVAL_MS) return null
-  sweptAt.set(home, now)
+// sweepHome reclaims disk space in an account's home. Conversations not on any
+// kept list (in-memory or on disk) and not held open here are forgotten
+// ORPHAN_MS after their last write if this process created them (`made`), and
+// only past KEEP_MS otherwise so another magpie process sharing the account
+// home (whose kept list may be overwritten on disk or whose parked turn is in
+// its own memory up to PARK_DEFAULT_MS) is never disrupted. agy logs are
+// removed past LOG_KEEP_MS (24h). Stale snapshot scratch and cache JSON
+// pruning run only at init (init: true) so an in-flight restore or live agy
+// cache write is never raced. SQLite summary-DB pruning runs only from the
+// timer (fromTimer: true) on its own clock (timerSweptAt) so request-path
+// sweeps never starve it, with FTS5 optimize gated on rows having been removed
+// and VACUUM gated on freelist ratio + size at most once per home per
+// COMPACT_INTERVAL_MS (24h); offThread runs it in summary-worker.mjs.
+export function sweepHome(home, list = keptOf(home), { now = Date.now(), force = false, init = false, fromTimer = false, offThread = false, made: mine = made, vacuumMinBytes, vacuumMinRatio } = {}) {
+  if (process.env.AGY_TUI_KEEP) return { orphans: 0, logs: 0, summaries: 0, optimized: false, vacuumed: false }
+  const clock = fromTimer ? timerSweptAt : sweptAt
+  if (!force && !init && now - (clock.get(home) ?? 0) < SWEEP_INTERVAL_MS) return null
+  clock.set(home, now)
 
   const ids = new Set([...list.values()].map((e) => e.id))
   for (const id of readKeptIdsFromDisk(home, now)) ids.add(id)
@@ -3480,8 +3575,9 @@ export function sweepHome(home, list = keptOf(home), { now = Date.now(), force =
   }
   let orphans = 0
   for (const [id, mtimeMs] of orphanMtime) {
-    if (now - mtimeMs > ORPHAN_MS) {
+    if (now - mtimeMs > (mine.has(id) ? ORPHAN_MS : KEEP_MS)) {
       forget(brainOf(home), id)
+      mine.delete(id)
       orphans++
     }
   }
@@ -3501,25 +3597,46 @@ export function sweepHome(home, list = keptOf(home), { now = Date.now(), force =
     }
   } catch {}
 
-  let summaries = 0
-  let vacuumed = false
+  const out = { orphans, logs, summaries: 0, optimized: false, vacuumed: false }
   const keepIds = new Set([...ids, ...holding.keys()])
   if (init) {
     pruneSummaryStore(home, keepIds, { deleteRows: false, compact: false, cleanCache: true })
   }
-  if (fromTimer) {
+  // one prune per home at a time: a tick while the previous worker still runs skips it
+  if (fromTimer && !pruning.has(home)) {
     const compact = now - (compactedAt.get(home) ?? 0) >= COMPACT_INTERVAL_MS
-    const res = pruneSummaryStore(home, keepIds, {
+    const dirty = summaryDirty.has(home)
+    const opts = {
       deleteRows: true,
       compact,
+      dirty,
       cleanCache: false,
       ...(vacuumMinBytes === undefined ? {} : { vacuumMinBytes }),
-    })
-    if (compact) compactedAt.set(home, now)
-    summaries = res.removed
-    vacuumed = res.vacuumed
+      ...(vacuumMinRatio === undefined ? {} : { vacuumMinRatio }),
+    }
+    const finish = (res) => {
+      if (compact) {
+        compactedAt.set(home, now)
+        summaryDirty.delete(home)
+      } else if (res.removed > 0) {
+        summaryDirty.add(home)
+      }
+      return res
+    }
+    if (offThread) {
+      const done = pruneSummaryStoreOffThread(home, keepIds, opts)
+        .then(finish)
+        .finally(() => pruning.delete(home))
+      pruning.set(home, done)
+      out.pruning = done
+    } else {
+      const res = finish(pruneSummaryStore(home, keepIds, opts))
+      out.summaries = res.removed
+      out.optimized = res.optimized
+      out.vacuumed = res.vacuumed
+    }
   }
-  return { orphans, logs, summaries, vacuumed }
+  return out
 }
 
 // keptOf is the account's list of kept conversations, by chatKey, oldest
@@ -3543,10 +3660,11 @@ function keptOf(home) {
       // never another turn's answer
       claimed.add(e.id)
     }
-    ensureSweepTimer()
   }
   if (prune(home, list)) saveKept(home, list)
   sweepHome(home, list, { force: init, init })
+  // start the periodic timer after the init sweep finishes so the first tick never races init
+  if (init) ensureSweepTimer()
   return list
 }
 
@@ -4148,30 +4266,52 @@ export async function handle(home, input, init = {}) {
   const said = headers.get("x-magpie-effort") ?? ""
   const agyModel = agyModelOf(model, (modelLists.get(home) ?? readModelList(home))?.list, body, said)
   // Chat translation can put a user message immediately after a tool result.
-  const continuation = resultOf(body.messages)
+  let fallback = null
+  const hasParked = (results, at) => {
+    if (results.some((message) => {
+      const entry = parked.get(parkedKey(home, scope, message.tool_call_id))
+      return Boolean(entry?.turn && !entry.turn.ended)
+    })) return true
+    fallback = findParkedByCall(home, scope, body.messages, results, at)
+    return Boolean(fallback)
+  }
+  const continuation = resultOf(body.messages, hasParked)
   if (continuation) {
-    const { tool: result, notes } = continuation
+    const { tool: result, notes, at } = continuation
     const noteAt = notes.findIndex((message) => message?.role !== "tool")
     const results = [result, ...(noteAt < 0 ? notes : notes.slice(0, noteAt))]
     const keys = results.map((message) => parkedKey(home, scope, message.tool_call_id))
     let key = keys.find((candidate) => parked.has(candidate))
     let entry = key && parked.get(key)
-    let fallback = null
     if (!entry) {
-      fallback = findParkedByCall(home, scope, body.messages, results)
+      fallback ??= findParkedByCall(home, scope, body.messages, results, at)
       if (fallback) {
         key = fallback.key
         entry = fallback.entry
       }
     }
     const waiting = entry?.turn
+    // the request's model (at its level) and tools are the parked agy's, or
+    // it isn't the one to go on in: the turn is replayed in an agy started
+    // for them, its answer not the old model's under the new one's name
+    let fits = false
     if (waiting && !waiting.ended) {
+      try {
+        fits = waiting.fit === fitOf(agyModel, mcpToolsOf(body))
+      } catch {
+        // tools the request can't have: the replay below says why
+      }
+    }
+    if (waiting && !waiting.ended && !fits) {
+      takeParked(key)
+      traceToolContinuation(id, "replay", "model_or_tools_changed")
+    } else if (waiting && !waiting.ended) {
       // a cut is taken only while agy holds more of the generation: with
       // nothing held, a compacted chat starts over from the client's
       // history, so the usage is the compacted chat's (#1991)
       const changes = fallback ? fallback.changes : []
-      const same = fallback ? true : parkedPrefixMatches(waiting.messages, body.messages, changes)
-      const cut = !same && waiting.holding?.() === true && parkedHistoryCut(waiting.messages, body.messages, entry.calls)
+      const same = fallback ? true : parkedPrefixMatches(waiting.messages, body.messages, changes, at)
+      const cut = !same && waiting.holding?.() === true && parkedHistoryCut(waiting.messages, body.messages, entry.calls, at)
       const prefixMatches = same || cut
       const idOf = (cid) => (fallback ? fallback.idMap.get(cid) : cid)
       let replies

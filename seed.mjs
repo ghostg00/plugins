@@ -12,6 +12,7 @@
 // its own, and each step's fields.)
 import { createRequire } from "node:module"
 import { randomUUID } from "node:crypto"
+import { Worker } from "node:worker_threads"
 import fs from "node:fs"
 import path from "node:path"
 
@@ -233,20 +234,27 @@ export function mendStores(home) {
 }
 
 const DEFAULT_VACUUM_MIN_BYTES = 16 * 1024 * 1024
+// VACUUM rewrites the whole store, so only when at least this share of its
+// pages are free (a real freelist, not one a few deletes left)
+const DEFAULT_VACUUM_MIN_RATIO = 0.25
 const DEFAULT_PRUNE_CHUNK = 100
 
 // pruneSummaryStore drops conversations whose files are already gone (and not
 // in keepIds) from agy's conversation_summaries.db (including its FTS5 search
 // index), and optionally prunes cache/conversation_metadata.json and
 // cache/last_conversations.json (cleanCache, init-only to avoid racing live
-// agy writes) or compacts FTS5 + VACUUMs the DB (compact, timer-only and rate-
-// limited per home). Dead IDs are deleted in short chunked transactions via a
-// temp table so conversations_fts is scanned once per chunk rather than once
-// per ID.
+// agy writes) or compacts the DB (compact, timer-only and rate-limited per
+// home): FTS5's optimize only when rows went (this pass, or `dirty`: earlier
+// passes since the last compact), and VACUUM only when at least
+// vacuumMinRatio of the pages, and vacuumMinBytes, are free. Dead IDs are
+// deleted in short chunked transactions via a temp table so conversations_fts
+// is scanned once per chunk rather than once per ID. It is synchronous: the
+// plugin runs it on a worker thread (summary-worker.mjs), never on the
+// request path's event loop.
 export function pruneSummaryStore(
   home,
   keepIds = new Set(),
-  { deleteRows = true, compact = false, cleanCache = false, vacuumMinBytes = DEFAULT_VACUUM_MIN_BYTES, chunkSize = DEFAULT_PRUNE_CHUNK } = {},
+  { deleteRows = true, compact = false, dirty = false, cleanCache = false, vacuumMinBytes = DEFAULT_VACUUM_MIN_BYTES, vacuumMinRatio = DEFAULT_VACUUM_MIN_RATIO, chunkSize = DEFAULT_PRUNE_CHUNK } = {},
 ) {
   const ac = path.join(home, ".gemini", "antigravity-cli")
   const live = new Set(keepIds)
@@ -260,6 +268,7 @@ export function pruneSummaryStore(
   } catch {}
 
   let removed = 0
+  let optimized = false
   let vacuumed = false
   const dbFile = path.join(ac, "conversation_summaries.db")
   const open = (deleteRows || compact) ? loadOpener() : null
@@ -325,15 +334,17 @@ export function pruneSummaryStore(
       }
 
       if (compact && vacuumMinBytes >= 0) {
-        let dbSize = 0
-        try { dbSize = fs.statSync(dbFile).size } catch {}
-        if (hasFts && (removed > 0 || dbSize >= vacuumMinBytes)) {
-          try { db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('optimize')") } catch {}
+        if (hasFts && (removed > 0 || dirty)) {
+          try {
+            db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('optimize')")
+            optimized = true
+          } catch {}
         }
         try {
           const pageSize = Number(db.all("PRAGMA page_size")[0]?.page_size ?? 0)
+          const pageCount = Number(db.all("PRAGMA page_count")[0]?.page_count ?? 0)
           const freePages = Number(db.all("PRAGMA freelist_count")[0]?.freelist_count ?? 0)
-          if (pageSize * freePages >= vacuumMinBytes && freePages > 0) {
+          if (freePages > 0 && pageCount > 0 && freePages / pageCount >= vacuumMinRatio && pageSize * freePages >= vacuumMinBytes) {
             db.exec("VACUUM")
             try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)") } catch {}
             vacuumed = true
@@ -371,7 +382,35 @@ export function pruneSummaryStore(
     }
   }
 
-  return { removed, vacuumed }
+  return { removed, optimized, vacuumed }
+}
+
+// pruneSummaryStoreOffThread runs pruneSummaryStore in summary-worker.mjs so
+// synchronous SQLite deletes, FTS5 optimize, and VACUUM never stall the plugin
+// host's event loop.
+export function pruneSummaryStoreOffThread(home, keepIds = new Set(), options = {}) {
+  const empty = { removed: 0, optimized: false, vacuumed: false }
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (res) => {
+      if (settled) return
+      settled = true
+      resolve(res && typeof res === "object" ? { removed: Number(res.removed) || 0, optimized: Boolean(res.optimized), vacuumed: Boolean(res.vacuumed) } : empty)
+    }
+    let worker
+    try {
+      worker = new Worker(new URL("./summary-worker.mjs", import.meta.url), {
+        workerData: { home, keepIds: [...keepIds], options },
+      })
+    } catch {
+      finish(empty)
+      return
+    }
+    worker.unref?.()
+    worker.once("message", finish)
+    worker.once("error", () => finish(empty))
+    worker.once("exit", () => finish(empty))
+  })
 }
 
 // asWal puts a store this plugin wrote (a copy, never agy's own) in WAL
