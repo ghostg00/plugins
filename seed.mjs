@@ -233,14 +233,21 @@ export function mendStores(home) {
 }
 
 const DEFAULT_VACUUM_MIN_BYTES = 16 * 1024 * 1024
+const DEFAULT_PRUNE_CHUNK = 100
 
 // pruneSummaryStore drops conversations whose files are already gone (and not
 // in keepIds) from agy's conversation_summaries.db (including its FTS5 search
-// index), cache/conversation_metadata.json and cache/last_conversations.json,
-// then optimizes FTS5 and compacts the SQLite file once enough free pages
-// accumulate. Safe to run periodically: busy/lock errors are ignored so active
-// agy turns are never interrupted.
-export function pruneSummaryStore(home, keepIds = new Set(), { vacuumMinBytes = DEFAULT_VACUUM_MIN_BYTES } = {}) {
+// index), and optionally prunes cache/conversation_metadata.json and
+// cache/last_conversations.json (cleanCache, init-only to avoid racing live
+// agy writes) or compacts FTS5 + VACUUMs the DB (compact, timer-only and rate-
+// limited per home). Dead IDs are deleted in short chunked transactions via a
+// temp table so conversations_fts is scanned once per chunk rather than once
+// per ID.
+export function pruneSummaryStore(
+  home,
+  keepIds = new Set(),
+  { deleteRows = true, compact = false, cleanCache = false, vacuumMinBytes = DEFAULT_VACUUM_MIN_BYTES, chunkSize = DEFAULT_PRUNE_CHUNK } = {},
+) {
   const ac = path.join(home, ".gemini", "antigravity-cli")
   const live = new Set(keepIds)
   try {
@@ -255,60 +262,74 @@ export function pruneSummaryStore(home, keepIds = new Set(), { vacuumMinBytes = 
   let removed = 0
   let vacuumed = false
   const dbFile = path.join(ac, "conversation_summaries.db")
-  const open = loadOpener()
+  const open = (deleteRows || compact) ? loadOpener() : null
   if (open && fs.existsSync(dbFile)) {
     let db
     try {
       db = open(dbFile)
       db.exec("PRAGMA busy_timeout = 2000")
-      const dead = new Set()
-      try {
-        for (const row of db.all("SELECT conversation_id FROM conversation_summaries")) {
-          const id = String(row.conversation_id ?? "")
-          if (id && !live.has(id)) dead.add(id)
-        }
-      } catch {}
       let hasFts = false
-      try {
-        for (const row of db.all("SELECT DISTINCT conversation_id FROM conversations_fts")) {
-          hasFts = true
-          const id = String(row.conversation_id ?? "")
-          if (id && !live.has(id)) dead.add(id)
-        }
-      } catch {}
       let hasParents = false
-      try {
-        for (const row of db.all("SELECT conversation_id FROM conversation_parents")) {
-          hasParents = true
-          const id = String(row.conversation_id ?? "")
-          if (id && !live.has(id)) dead.add(id)
-        }
-      } catch {}
-
-      if (dead.size > 0) {
-        const delSummary = (() => { try { return db.stmt("DELETE FROM conversation_summaries WHERE conversation_id = ?") } catch { return null } })()
-        const delParent = hasParents ? (() => { try { return db.stmt("DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?") } catch { return null } })() : null
-        const delFts = hasFts ? (() => { try { return db.stmt("DELETE FROM conversations_fts WHERE conversation_id = ?") } catch { return null } })() : null
-        db.exec("BEGIN")
+      const dead = new Set()
+      if (deleteRows) {
         try {
-          for (const id of dead) {
-            if (delSummary) delSummary(id)
-            if (delParent) delParent(id, id)
-            if (delFts) delFts(id)
+          for (const row of db.all("SELECT conversation_id FROM conversation_summaries")) {
+            const id = String(row.conversation_id ?? "")
+            if (id && !live.has(id)) dead.add(id)
           }
-          db.exec("COMMIT")
-          removed = dead.size
-        } catch (err) {
-          try { db.exec("ROLLBACK") } catch {}
-          throw err
-        }
-        if (delFts) {
-          try { db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('optimize')") } catch {}
-        }
-        try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)") } catch {}
+        } catch {}
+        try {
+          for (const row of db.all("SELECT DISTINCT conversation_id FROM conversations_fts")) {
+            hasFts = true
+            const id = String(row.conversation_id ?? "")
+            if (id && !live.has(id)) dead.add(id)
+          }
+        } catch {}
+        try {
+          for (const row of db.all("SELECT conversation_id FROM conversation_parents")) {
+            hasParents = true
+            const id = String(row.conversation_id ?? "")
+            if (id && !live.has(id)) dead.add(id)
+          }
+        } catch {}
+      } else if (compact) {
+        try { db.all("SELECT 1 FROM conversations_fts LIMIT 1"); hasFts = true } catch {}
       }
 
-      if (vacuumMinBytes >= 0) {
+      if (dead.size > 0) {
+        const deadList = [...dead]
+        const step = Math.max(1, Math.floor(chunkSize) || DEFAULT_PRUNE_CHUNK)
+        db.exec("CREATE TEMP TABLE IF NOT EXISTS _dead (id TEXT PRIMARY KEY)")
+        const insDead = db.stmt("INSERT OR IGNORE INTO temp._dead (id) VALUES (?)")
+        const delSummary = (() => { try { return db.stmt("DELETE FROM conversation_summaries WHERE conversation_id IN (SELECT id FROM temp._dead)") } catch { return null } })()
+        const delParent = hasParents ? (() => { try { return db.stmt("DELETE FROM conversation_parents WHERE conversation_id IN (SELECT id FROM temp._dead) OR parent_id IN (SELECT id FROM temp._dead)") } catch { return null } })() : null
+        const delFts = hasFts ? (() => { try { return db.stmt("DELETE FROM conversations_fts WHERE rowid IN (SELECT rowid FROM conversations_fts WHERE conversation_id IN (SELECT id FROM temp._dead))") } catch { return null } })() : null
+        for (let i = 0; i < deadList.length; i += step) {
+          const slice = deadList.slice(i, i + step)
+          db.exec("BEGIN")
+          try {
+            db.exec("DELETE FROM temp._dead")
+            for (const id of slice) insDead(id)
+            if (delSummary) delSummary()
+            if (delParent) delParent()
+            if (delFts) delFts()
+            db.exec("COMMIT")
+            removed += slice.length
+          } catch (err) {
+            try { db.exec("ROLLBACK") } catch {}
+            throw err
+          }
+        }
+        try { db.exec("DROP TABLE IF EXISTS temp._dead") } catch {}
+        try { db.exec("PRAGMA wal_checkpoint(PASSIVE)") } catch {}
+      }
+
+      if (compact && vacuumMinBytes >= 0) {
+        let dbSize = 0
+        try { dbSize = fs.statSync(dbFile).size } catch {}
+        if (hasFts && (removed > 0 || dbSize >= vacuumMinBytes)) {
+          try { db.exec("INSERT INTO conversations_fts(conversations_fts) VALUES('optimize')") } catch {}
+        }
         try {
           const pageSize = Number(db.all("PRAGMA page_size")[0]?.page_size ?? 0)
           const freePages = Number(db.all("PRAGMA freelist_count")[0]?.freelist_count ?? 0)
@@ -324,28 +345,30 @@ export function pruneSummaryStore(home, keepIds = new Set(), { vacuumMinBytes = 
     }
   }
 
-  const metaFile = path.join(ac, "cache", "conversation_metadata.json")
-  let meta = null
-  try { meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) } catch {}
-  const listed = meta?.conversations && typeof meta.conversations === "object" ? meta.conversations : null
-  if (listed) {
-    let changed = false
-    for (const id of Object.keys(listed)) {
-      if (!live.has(id)) {
-        delete listed[id]
-        changed = true
+  if (cleanCache) {
+    const metaFile = path.join(ac, "cache", "conversation_metadata.json")
+    let meta = null
+    try { meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) } catch {}
+    const listed = meta?.conversations && typeof meta.conversations === "object" ? meta.conversations : null
+    if (listed) {
+      let changed = false
+      for (const id of Object.keys(listed)) {
+        if (!live.has(id)) {
+          delete listed[id]
+          changed = true
+        }
       }
+      if (changed) writeJSON(metaFile, meta)
     }
-    if (changed) writeJSON(metaFile, meta)
-  }
 
-  const lastFile = path.join(ac, "cache", "last_conversations.json")
-  let last = null
-  try { last = JSON.parse(fs.readFileSync(lastFile, "utf8")) } catch {}
-  if (last && typeof last === "object") {
-    const entries = Object.entries(last)
-    const kept = entries.filter(([, id]) => live.has(String(id ?? "")))
-    if (kept.length !== entries.length) writeJSON(lastFile, Object.fromEntries(kept))
+    const lastFile = path.join(ac, "cache", "last_conversations.json")
+    let last = null
+    try { last = JSON.parse(fs.readFileSync(lastFile, "utf8")) } catch {}
+    if (last && typeof last === "object") {
+      const entries = Object.entries(last)
+      const kept = entries.filter(([, id]) => live.has(String(id ?? "")))
+      if (kept.length !== entries.length) writeJSON(lastFile, Object.fromEntries(kept))
+    }
   }
 
   return { removed, vacuumed }

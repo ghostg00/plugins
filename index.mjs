@@ -2748,8 +2748,8 @@ function mendHome(home) {
 const KEEP_MS = 24 * 3600_000
 const ORPHAN_MS = 30 * 60_000
 const SWEEP_INTERVAL_MS = 10 * 60_000
+const COMPACT_INTERVAL_MS = 24 * 3600_000
 const LOG_KEEP_MS = 24 * 3600_000
-const MAX_LOGS = 50
 const MAX_KEPT = 32
 // Multi-turn conversations (at least LONG_KEPT_ROWS messages) keep at least
 // LONG_KEPT_SLOTS of MAX_KEPT so a burst of short one-shot requests does not
@@ -2760,6 +2760,7 @@ const KEPT_FILE = "agy-tui-conversations.json"
 const CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const keptByHome = new Map()
 const sweptAt = new Map()
+const compactedAt = new Map()
 let sweepTimer = null
 const sha = (s) => createHash("sha256").update(s).digest("hex")
 const brainOf = (home) => path.join(home, ".gemini", "antigravity-cli", "brain")
@@ -3419,25 +3420,47 @@ function ensureSweepTimer() {
     for (const [home, list] of keptByHome) {
       try {
         if (prune(home, list)) saveKept(home, list)
-        sweepHome(home, list)
+        sweepHome(home, list, { fromTimer: true })
       } catch {}
     }
   }, SWEEP_INTERVAL_MS)
   sweepTimer.unref?.()
 }
 
+// readKeptIdsFromDisk re-reads agy-tui-conversations.json so a periodic sweep
+// never treats conversations kept by another magpie process sharing the same
+// account home as orphans.
+function readKeptIdsFromDisk(home, now) {
+  const out = new Set()
+  let saved = null
+  try { saved = JSON.parse(fs.readFileSync(path.join(home, KEPT_FILE), "utf8")) } catch {}
+  for (const e of Array.isArray(saved?.kept) ? saved.kept : []) {
+    const id = String(e?.id ?? "")
+    if (!CONVERSATION_ID.test(id)) continue
+    if (Number.isFinite(e?.at) && now - e.at > KEEP_MS) continue
+    out.add(id)
+  }
+  return out
+}
+
 // sweepHome reclaims disk space in an account's home: orphan conversations not
-// on the kept list and not currently held open (older than ORPHAN_MS), stale
-// snapshots, aged/excess agy logs, and deleted conversations left behind in
-// conversation_summaries.db / cache/*.json. Throttled to SWEEP_INTERVAL_MS
-// unless forced.
-export function sweepHome(home, list = keptOf(home), { now = Date.now(), force = false, vacuumMinBytes } = {}) {
+// on any kept list (in-memory or on disk) and not currently held open (older
+// than ORPHAN_MS), and agy logs older than LOG_KEEP_MS (24h). Stale snapshot
+// cleanup and cache JSON pruning run only at init (init: true) so an in-flight
+// snapshot restore or live agy cache write is never raced. SQLite summary-DB
+// pruning runs only off the request path (fromTimer: true), with FTS5 optimize
+// + VACUUM gated to at most once per home per COMPACT_INTERVAL_MS (24h).
+export function sweepHome(home, list = keptOf(home), { now = Date.now(), force = false, init = false, fromTimer = false, vacuumMinBytes } = {}) {
   if (process.env.AGY_TUI_KEEP) return { orphans: 0, logs: 0, summaries: 0, vacuumed: false }
-  if (!force && now - (sweptAt.get(home) ?? 0) < SWEEP_INTERVAL_MS) return null
+  if (!force && !init && now - (sweptAt.get(home) ?? 0) < SWEEP_INTERVAL_MS) return null
   sweptAt.set(home, now)
 
   const ids = new Set([...list.values()].map((e) => e.id))
-  sweepSnapshots(home, new Set([...list.values()].filter((e) => e.lent).map((e) => e.id)))
+  for (const id of readKeptIdsFromDisk(home, now)) ids.add(id)
+
+  // sweepSnapshots deletes dot-named scratch folders (.restore-* / .take-*),
+  // so run it only at init before any restore can be in flight.
+  if (init) sweepSnapshots(home, new Set([...list.values()].filter((e) => e.lent).map((e) => e.id)))
 
   const ac = path.dirname(brainOf(home))
   // Collect the newest mtime across brain/<id> and conversations/<id>.db* so
@@ -3465,27 +3488,38 @@ export function sweepHome(home, list = keptOf(home), { now = Date.now(), force =
 
   let logs = 0
   const logDir = path.join(ac, "log")
-  let logEntries = []
   try {
     for (const name of fs.readdirSync(logDir)) {
       const file = path.join(logDir, name)
       try {
         const st = fs.statSync(file)
-        if (st.isFile()) logEntries.push({ file, mtimeMs: st.mtimeMs })
+        if (st.isFile() && now - st.mtimeMs > LOG_KEEP_MS) {
+          fs.rmSync(file, { force: true })
+          logs++
+        }
       } catch {}
     }
   } catch {}
-  logEntries.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  for (let i = 0; i < logEntries.length; i++) {
-    const entry = logEntries[i]
-    if (now - entry.mtimeMs > LOG_KEEP_MS || (i >= MAX_LOGS && now - entry.mtimeMs > ORPHAN_MS)) {
-      try { fs.rmSync(entry.file, { force: true }); logs++ } catch {}
-    }
-  }
 
+  let summaries = 0
+  let vacuumed = false
   const keepIds = new Set([...ids, ...holding.keys()])
-  const { removed, vacuumed } = pruneSummaryStore(home, keepIds, vacuumMinBytes === undefined ? undefined : { vacuumMinBytes })
-  return { orphans, logs, summaries: removed, vacuumed }
+  if (init) {
+    pruneSummaryStore(home, keepIds, { deleteRows: false, compact: false, cleanCache: true })
+  }
+  if (fromTimer) {
+    const compact = now - (compactedAt.get(home) ?? 0) >= COMPACT_INTERVAL_MS
+    const res = pruneSummaryStore(home, keepIds, {
+      deleteRows: true,
+      compact,
+      cleanCache: false,
+      ...(vacuumMinBytes === undefined ? {} : { vacuumMinBytes }),
+    })
+    if (compact) compactedAt.set(home, now)
+    summaries = res.removed
+    vacuumed = res.vacuumed
+  }
+  return { orphans, logs, summaries, vacuumed }
 }
 
 // keptOf is the account's list of kept conversations, by chatKey, oldest
@@ -3512,7 +3546,7 @@ function keptOf(home) {
     ensureSweepTimer()
   }
   if (prune(home, list)) saveKept(home, list)
-  sweepHome(home, list, { force: init })
+  sweepHome(home, list, { force: init, init })
   return list
 }
 
