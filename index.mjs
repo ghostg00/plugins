@@ -8,7 +8,7 @@ import { startLogin } from "./login.mjs"
 import { writeDefaultAgentFiles } from "./default-agent.mjs"
 import { agyHasUsageSubcommand, agyTooOld, MIN_AGY_VERSION, oldAgyError, USAGE_SUBCOMMAND_AGY_VERSION } from "./agy-version.mjs"
 import { conversationDb, conversationWorkspace, liveReply, callsAfter, usageOf, lastStep, modelStepStatus } from "./live.mjs"
-import { canSeed, chunks, experimented, mendStores, resumed, turnLog, writeConversation } from "./seed.mjs"
+import { canSeed, chunks, experimented, mendStores, pruneSummaryStore, resumed, turnLog, writeConversation } from "./seed.mjs"
 import { RENEWAL_STALLED, stalledRenewal } from "./renewal.mjs"
 import { MAX_SNAPSHOTS, dropSnapshot, dropStage, hasSnapshot, putBack, stageSnapshot, sweepSnapshots, takeSnapshot } from "./snapshot.mjs"
 import { mcpToolsOf, unfit } from "./tools.mjs"
@@ -968,6 +968,10 @@ const claimed = new Set()
 // their way to one (carriedOn's claim, until its agy has it): a
 // conversation is put back as it was (restored) only when none has it
 const holding = new Map()
+// pendingForget records conversations evicted from the kept list while an agy
+// still held them open; once the last hold releases, forget() runs unless the
+// conversation was kept again in the meantime.
+const pendingForget = new Map()
 function hold(id) {
   if (!id) return () => {}
   holding.set(id, (holding.get(id) ?? 0) + 1)
@@ -977,7 +981,15 @@ function hold(id) {
     held = false
     const n = (holding.get(id) ?? 1) - 1
     if (n > 0) holding.set(id, n)
-    else holding.delete(id)
+    else {
+      holding.delete(id)
+      const pendingHome = pendingForget.get(id)
+      if (pendingHome) {
+        pendingForget.delete(id)
+        const list = keptByHome.get(pendingHome)
+        if (!list || ![...list.values()].some((o) => o.id === id)) forget(brainOf(pendingHome), id)
+      }
+    }
   }
 }
 
@@ -1628,10 +1640,13 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
     throw new Failure(500, `agy-tui couldn't ready the turn's folder: ${error.message}`)
   }
   const brain = path.join(home, ".gemini", "antigravity-cli", "brain")
+  const convsDir = path.join(home, ".gemini", "antigravity-cli", "conversations")
   // the message, once a request gives it (begin)
   let prompt = ""
   let before
   try { before = new Set(fs.readdirSync(brain)) } catch { before = new Set() }
+  let convsBefore
+  try { convsBefore = new Set(fs.readdirSync(convsDir).filter((n) => n.endsWith(".db")).map((n) => n.slice(0, -3))) } catch { convsBefore = new Set() }
   // agy's logs from before it starts: its own is the one it adds
   let logsBefore
   try { logsBefore = new Set(fs.readdirSync(path.join(home, ".gemini", "antigravity-cli", "log"))) } catch { logsBefore = new Set() }
@@ -1715,6 +1730,29 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
     if (found?.id) {
       claimed.add(found.id)
       opened(found.id)
+    }
+  }
+  // forgetOwned cleans up the conversation agy wrote for a turn that did not
+  // keep it — including turns that failed, aborted, or ignored --conversation
+  // before look() could identify found.id, matched via this terminal's unique ws.
+  const forgetOwned = (knownId) => {
+    const ids = new Set()
+    if (CONVERSATION_ID.test(String(knownId ?? ""))) ids.add(knownId)
+    try {
+      for (const name of fs.readdirSync(convsDir)) {
+        if (!name.endsWith(".db")) continue
+        const cid = name.slice(0, -3)
+        if (cid === activeConversation || convsBefore.has(cid) || ids.has(cid) || !CONVERSATION_ID.test(cid)) continue
+        if (owns(cid)) ids.add(cid)
+      }
+    } catch {}
+    for (const cid of ids) {
+      if (cid !== knownId) {
+        const list = keptByHome.get(home)
+        if (list && [...list.values()].some((o) => o.id === cid)) continue
+        if (holding.has(cid)) { pendingForget.set(cid, home); continue }
+      }
+      forget(brain, cid)
     }
   }
   // what the model has said so far, its text and its thinking, from agy's
@@ -1866,7 +1904,7 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
       }
       await settle()
     } catch (error) {
-      await cleanup()
+      await leaving(cleanup().then(() => forgetOwned(found?.id)))
       throw error
     }
   })()
@@ -1986,7 +2024,7 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
         took = resumed(home, conversation, startedAt)
       }
       if (took === false) {
-        await cleanup()
+        await leaving(cleanup().then(() => forgetOwned(null)))
         throw Object.assign(new Failure(502, `agy didn't start with conversation ${conversation}`), { ignored: true })
       }
       checkedResume = true
@@ -2058,7 +2096,7 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
       // prompt of its own agy stops at is the answer's to meet
       await waitFor("turn", () => screen.includes(BUSY) || Boolean(answerOf(brain, before, prompt, null, from, owns)), SUBMIT_MS, true)
     } catch (error) {
-      await cleanup()
+      await leaving(cleanup().then(() => forgetOwned(found?.id)))
       throw error
     }
 
@@ -2304,7 +2342,7 @@ async function launch({ agy, home, model, tools = [], helper = process.env.MAGPI
           const reused = !ended && !cleaning && !drifted && leaveSpare(key, next, terminal, promptKind(screen) === "question")
           keep(home, scope, turn.messages, id, [last.text, joined(since(turn, live.text), last.more)], { ws, ownHome }, reused ? key : null, reused ? null : leaving(cleanup()))
         } else {
-          await leaving(cleanup().then(() => forget(brain, id)))
+          await leaving(cleanup().then(() => forgetOwned(id)))
         }
       }
     })()
@@ -2708,6 +2746,10 @@ function mendHome(home) {
 // the next one, with its snapshot; MAX_SNAPSHOTS an account (the oldest
 // go first).
 const KEEP_MS = 24 * 3600_000
+const ORPHAN_MS = 30 * 60_000
+const SWEEP_INTERVAL_MS = 10 * 60_000
+const LOG_KEEP_MS = 24 * 3600_000
+const MAX_LOGS = 50
 const MAX_KEPT = 32
 // Multi-turn conversations (at least LONG_KEPT_ROWS messages) keep at least
 // LONG_KEPT_SLOTS of MAX_KEPT so a burst of short one-shot requests does not
@@ -2717,6 +2759,8 @@ const LONG_KEPT_SLOTS = 8
 const KEPT_FILE = "agy-tui-conversations.json"
 const CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const keptByHome = new Map()
+const sweptAt = new Map()
+let sweepTimer = null
 const sha = (s) => createHash("sha256").update(s).digest("hex")
 const brainOf = (home) => path.join(home, ".gemini", "antigravity-cli", "brain")
 
@@ -3363,19 +3407,95 @@ function dropKept(home, list, e) {
   const spare = e.spare
   e.spare = null
   leaving(Promise.resolve(e.ready).then(() => (spare ? dropSpare(spare) : null)).then(() => {
-    if (holding.has(e.id) || [...list.values()].some((o) => o.id === e.id)) return
+    if ([...list.values()].some((o) => o.id === e.id)) return
+    if (holding.has(e.id)) { pendingForget.set(e.id, home); return }
     forget(brainOf(home), e.id)
   }))
 }
 
+function ensureSweepTimer() {
+  if (sweepTimer) return
+  sweepTimer = setInterval(() => {
+    for (const [home, list] of keptByHome) {
+      try {
+        if (prune(home, list)) saveKept(home, list)
+        sweepHome(home, list)
+      } catch {}
+    }
+  }, SWEEP_INTERVAL_MS)
+  sweepTimer.unref?.()
+}
+
+// sweepHome reclaims disk space in an account's home: orphan conversations not
+// on the kept list and not currently held open (older than ORPHAN_MS), stale
+// snapshots, aged/excess agy logs, and deleted conversations left behind in
+// conversation_summaries.db / cache/*.json. Throttled to SWEEP_INTERVAL_MS
+// unless forced.
+export function sweepHome(home, list = keptOf(home), { now = Date.now(), force = false, vacuumMinBytes } = {}) {
+  if (process.env.AGY_TUI_KEEP) return { orphans: 0, logs: 0, summaries: 0, vacuumed: false }
+  if (!force && now - (sweptAt.get(home) ?? 0) < SWEEP_INTERVAL_MS) return null
+  sweptAt.set(home, now)
+
+  const ids = new Set([...list.values()].map((e) => e.id))
+  sweepSnapshots(home, new Set([...list.values()].filter((e) => e.lent).map((e) => e.id)))
+
+  const ac = path.dirname(brainOf(home))
+  // Collect the newest mtime across brain/<id> and conversations/<id>.db* so
+  // an orphan whose -wal was just written is never treated as stale.
+  const orphanMtime = new Map()
+  for (const [dir, idOf] of [["brain", (n) => n], ["conversations", (n) => n.replace(/\.db(-wal|-shm)?$/, "")]]) {
+    let names = []
+    try { names = fs.readdirSync(path.join(ac, dir)) } catch {}
+    for (const name of names) {
+      const id = idOf(name)
+      if (ids.has(id) || holding.has(id) || !CONVERSATION_ID.test(id)) continue
+      try {
+        const mtimeMs = fs.statSync(path.join(ac, dir, name)).mtimeMs
+        if (mtimeMs > (orphanMtime.get(id) ?? -Infinity)) orphanMtime.set(id, mtimeMs)
+      } catch {}
+    }
+  }
+  let orphans = 0
+  for (const [id, mtimeMs] of orphanMtime) {
+    if (now - mtimeMs > ORPHAN_MS) {
+      forget(brainOf(home), id)
+      orphans++
+    }
+  }
+
+  let logs = 0
+  const logDir = path.join(ac, "log")
+  let logEntries = []
+  try {
+    for (const name of fs.readdirSync(logDir)) {
+      const file = path.join(logDir, name)
+      try {
+        const st = fs.statSync(file)
+        if (st.isFile()) logEntries.push({ file, mtimeMs: st.mtimeMs })
+      } catch {}
+    }
+  } catch {}
+  logEntries.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (let i = 0; i < logEntries.length; i++) {
+    const entry = logEntries[i]
+    if (now - entry.mtimeMs > LOG_KEEP_MS || (i >= MAX_LOGS && now - entry.mtimeMs > ORPHAN_MS)) {
+      try { fs.rmSync(entry.file, { force: true }); logs++ } catch {}
+    }
+  }
+
+  const keepIds = new Set([...ids, ...holding.keys()])
+  const { removed, vacuumed } = pruneSummaryStore(home, keepIds, vacuumMinBytes === undefined ? undefined : { vacuumMinBytes })
+  return { orphans, logs, summaries: removed, vacuumed }
+}
+
 // keptOf is the account's list of kept conversations, by chatKey, oldest
 // first, with those past KEEP_MS gone. Read from its file the first time,
-// when a conversation left in the account's home by none on the list
-// (from a run that ended before it could forget it) goes too, once it is
-// older than KEEP_MS.
+// and swept periodically so orphan conversations, logs, and summary DB rows
+// do not grow unbounded while the process stays up.
 function keptOf(home) {
   let list = keptByHome.get(home)
-  if (!list) {
+  const init = !list
+  if (init) {
     list = new Map()
     keptByHome.set(home, list)
     let saved = null
@@ -3389,22 +3509,10 @@ function keptOf(home) {
       // never another turn's answer
       claimed.add(e.id)
     }
-    const ids = new Set([...list.values()].map((e) => e.id))
-    sweepSnapshots(home, new Set([...list.values()].filter((e) => e.lent).map((e) => e.id)))
-    const ac = path.dirname(brainOf(home))
-    for (const [dir, idOf] of [["brain", (n) => n], ["conversations", (n) => n.replace(/\.db(-wal|-shm)?$/, "")]]) {
-      let names = []
-      try { names = fs.readdirSync(path.join(ac, dir)) } catch {}
-      for (const name of names) {
-        const id = idOf(name)
-        if (ids.has(id) || claimed.has(id) || !CONVERSATION_ID.test(id)) continue
-        try {
-          if (Date.now() - fs.statSync(path.join(ac, dir, name)).mtimeMs > KEEP_MS) forget(brainOf(home), id)
-        } catch {}
-      }
-    }
+    ensureSweepTimer()
   }
   if (prune(home, list)) saveKept(home, list)
+  sweepHome(home, list, { force: init })
   return list
 }
 
@@ -3462,6 +3570,7 @@ function rowsKey(scope, rows) {
 }
 
 function keep(home, scope, messages, id, replies, place, spare, gone) {
+  pendingForget.delete(id)
   const list = keptOf(home)
   const key = keptKey(scope, messages)
   const old = list.get(key)
