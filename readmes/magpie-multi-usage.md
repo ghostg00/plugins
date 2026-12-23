@@ -6,7 +6,7 @@ Running separate [Magpie](https://github.com/yetone/magpie) setups across a work
 
 Works out of the box with zero configuration for local usage across Claude Code, Codex, OpenCode, Antigravity, and Gemini CLI, complete with a headless CLI. Whenever you want to combine machines that do not share Magpie's built-in sync, connect a dedicated private GitHub repository in a minute: each device commits only sanitized daily aggregate counters, never prompts, responses, or credentials.
 
-![Multi-Device Usage dashboard in Magpie](docs/images/overview-light.png)
+![Multi-Device Usage in Magpie showing a 7-day stacked bar chart with sample data](docs/images/overview-light.png)
 
 > [!NOTE]
 > Magpie's built-in sync (WebDAV / S3 / Azure / GitHub) only combines usage across devices that sync the **same** configuration. If all your devices already share one Magpie sync config, you can simply enable Magpie's built-in usage sync instead.
@@ -19,9 +19,9 @@ Works out of the box with zero configuration for local usage across Claude Code,
 - **Optional diagnostic logging**: Disabled (`"off"`) by default so zero log directories or files are created until you enable it via Settings or CLI.
 - **Privacy-first isolation**: Never reads Magpie backup passphrases or credentials, never writes to `~/.config/magpie`, and stores tokens only in an env var or `0600` credentials file.
 
-## Installation
+Hover over a time point or focus it with the keyboard to see totals and per-model tokens below the chart. The line chart marks that time with a thin guide.
 
-`magpie-multi-usage` is registered in the official [Magpie plugin registry](https://github.com/magpie-community/plugins) and published on npm.
+## Installation
 
 - **Magpie Desktop / `magpie web` (Recommended)**: Open **Plugins → Discover**, search for **Multi-Device Usage** (`magpie-multi-usage`), and click **Install**.
 - **Magpie CLI**:

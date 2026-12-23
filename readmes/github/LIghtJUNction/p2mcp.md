@@ -1,5 +1,9 @@
 # p2mcp
 
+<!-- readmeter:views -->
+![README](https://github.com/LIghtJUNction/gh-readmeter/releases/download/portfolio-readmeters/repo-1484999208.gif)![README views (estimated)](https://img.shields.io/github/downloads/LIghtJUNction/gh-readmeter/portfolio-readmeters/repo-1484999208.gif.svg?label=README+%E6%9F%A5%E7%9C%8B%E6%AC%A1%E6%95%B0%EF%BC%88%E4%BC%B0%E7%AE%97%EF%BC%89&style=flat-square&labelColor=24292f&color=087f70&displayAssetName=false)
+<!-- /readmeter:views -->
+
 English · [简体中文](README.zh-CN.md)
 
 p2mcp connects an external AI to coding harnesses such as Codex and Claude Code. The harness sends requests to p2mcp as a model API. The external AI receives those requests and supplies model responses over MCP.
@@ -179,6 +183,22 @@ The wrapper reads `~/.config/p2mcp/p2mcp.toml` by default and also supports `XDG
 
 ## Connect through SSMCP
 
+### Use the SSMCP plugin preset
+
+On a publisher running a build of SSMCP that includes the [plugin manager](https://github.com/LIghtJUNction/ssmcp/blob/main/docs/plugins.md), the official `p2mcp` preset is available for a separately running, unauthenticated MCP listener at `http://127.0.0.1:7330/mcp`. It creates a managed fragment in the SSMCP configuration's sibling `.d` directory and publishes `/p2mcp` through the normal global mounts.
+
+```bash
+ssmcp plugin search p2mcp
+ssmcp plugin inspect p2mcp
+ssmcp plugin install p2mcp
+ssmcp plugin enable p2mcp --yes
+ssmcp shell 'ls /p2mcp'
+```
+
+Use the same `-F FILE` prefix for those SSMCP commands if you publish from an explicitly selected configuration. The preset does not start p2mcp or a coding harness, install software, sign in, or grant new relay permissions. For an authentication-enabled listener, a non-default port, or only one selected relay/host, use the existing host-specific installer below instead. Do not install the preset alongside an existing `/p2mcp` mount: the manager rejects collisions and leaves your old port, token environment reference, and host mounts unchanged. If you elect to migrate, first back up and review the existing configuration, and retain the host-specific method whenever it is needed.
+
+### Host-specific installer (custom endpoint and authentication)
+
 `install ssmcp` registers p2mcp's local HTTP MCP endpoint as an SSMCP resource and mounts it at `/p2mcp` for a specific host. The command reads the `[mcp]` listener address and port and merges the resource and mount into the SSMCP configuration. Use the respective commands or services for startup, authentication, and process management.
 
 ```bash
@@ -231,7 +251,7 @@ resume CONTEXT call receive {"request_id":"REQUEST_ID"}
 
 Replace `CONTEXT` with the context from `exec` and `REQUEST_ID` with the target session's current request ID. Reply with `resume CONTEXT call respond {...}` using the formats in the next section. The SSMCP `context` identifies the selected mount, while the p2mcp `session_hash` identifies one model request. The first `receive` gets tool definitions. Subsequent calls can reuse the returned `cursor` for deltas, which include any changed tool definitions.
 
-For multiple devices on the same account, run `ls /_hosts` to find a device, then select it with `exec /_hosts/DEVICE/p2mcp`. Use the returned `DEVICE:context` verbatim in later commands. Set SSMCP's `publisher_name` (supported since 0.12.18) to keep device paths stable. Device listing and naming require an SSMCP version that supports them. [SSMCP device documentation](https://github.com/LIghtJUNction/ssmcp/blob/741684fd3c8a87dbe4ad18f7cc5b97ef57a0c442/README.zh-CN.md)
+For multiple devices on the same account, run `ls /_hosts` to find a device, then select it with `exec /_hosts/DEVICE/p2mcp`. Use the returned `DEVICE:context` verbatim in later commands. SSMCP 0.30.7 and later support the explicit `publisher_name = "${HOSTNAME}"` marker, which resolves the publisher's operating-system hostname at startup. To keep a device path fixed independently of its hostname, explicitly choose a unique `publisher_name` (supported since 0.12.18). Device listing and naming require an SSMCP version that supports them. [SSMCP device documentation](https://github.com/LIghtJUNction/ssmcp/blob/main/README.zh-CN.md)
 
 Foreground and regular `ssmcp --background` publishers reload mounts after reading the same configuration in two consecutive polls. An `--system-background` publisher that uses systemd credentials requires a service restart. Changes to the destination, port, CA, device name, or `tunnel_connect` also require a publisher restart. If the mount is missing, verify the running publisher's configuration path, destination, and version, then check the logs for `reloaded mounts` or `reload rejected`. Older binaries may reject fields introduced in newer configuration formats.
 

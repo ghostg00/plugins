@@ -29,11 +29,12 @@ no install-time hook, so each install is one command; both are covered below.
   following live theme changes. UI text is set in Inter for Latin and
   思源黑体 (Noto Sans SC) for Chinese, both bundled under the SIL OFL.
 - **A standalone web board** at `http://127.0.0.1:8787` for use outside Magpie.
-- **An MCP server over HTTP** at `http://127.0.0.1:3478/mcp` with ten tools:
-  list and register projects, read a board, create/edit/delete tasks, add
-  comments, and three intent tools (`start_task`,
-  `request_confirmation`, `complete_task`) that move a task through the
-  workflow for agents. A stdio entry remains for command-only clients.
+- **An MCP server over HTTP** at `http://127.0.0.1:3478/mcp` with eleven
+  tools: list and register projects, read a board, create/edit/delete tasks,
+  add comments, and four intent tools (`start_task`,
+  `request_confirmation`, `confirm_task`, `complete_task`) that move a task
+  through the workflow for agents. A stdio entry remains for command-only
+  clients.
 - **A Library plugin** whose import registers the MCP server in Magpie and
   writes it into the agents you choose.
 - **An agent skill** at `skills/taskboard/SKILL.md` so agents know when and how
@@ -204,11 +205,12 @@ folder.
 | `taskboard remove-project <project> [--projects-file <file>]` | Unregister by id, name, or folder path; never deletes `TaskBoard.md` |
 
 Environment variables: `TASKBOARD_PROJECTS_FILE` points at the registry file,
-and `TASKBOARD_PROJECT` sets the default project id for MCP calls. Without a
-`--projects-file`, `serve`, `mcp`, and `list` treat the positional folder
-(default: the current directory) as a single in-memory project;
-`add-project` and `remove-project` need the registry file, as a flag or the
-environment variable.
+`TASKBOARD_PROJECT` sets the default project id for MCP calls, and
+`TASKBOARD_NUMBERING_FILE` overrides the shared task-id counter described
+below. Without a `--projects-file`, `serve`, `mcp`, and `list` treat the
+positional folder (default: the current directory) as a single in-memory
+project; `add-project` and `remove-project` need the registry file, as a flag
+or the environment variable.
 
 ## MCP server
 
@@ -262,9 +264,10 @@ an error asking for one.
 | `update_task` | Edit an existing task's title, description, or priority; there is no `status` argument |
 | `add_comment` | Append a comment to a task |
 | `delete_task` | Delete a task and its comments; use it when the user asks to drop a task |
-| `start_task` | Start work: To Do → In Progress (a no-op when already In Progress); a 待确认 task moves only with `userConfirmed: true`, after the user confirmed |
+| `start_task` | Start work: To Do → In Progress (a no-op when already In Progress); a 待确认 task is rejected and the error points at `confirm_task` — it no longer takes `userConfirmed` |
 | `request_confirmation` | Ask the human to decide: To Do/In Progress → 待确认; `question` is required and recorded as a comment |
-| `complete_task` | Finish delivered work: In Progress → the task is deleted; `summary` is optional and only echoed in the result; rejected from To Do ("start it first") and from 待确认 ("waiting for the user's confirmation") |
+| `confirm_task` | Apply the user's confirmation: 待确认 → To Do, only after the user actually answered the pending question (`userConfirmed: true` required, set only then); the optional `comment` records their answer; only applies to a task in 待确认 |
+| `complete_task` | Finish delivered work: In Progress → the task is deleted; `summary` is optional and only echoed in the result; rejected from To Do ("start it first") and from 待确认 (confirm it with `confirm_task`, then start it) |
 
 The columns are `confirm` (待确认, the first column: a blocking gate that needs
 a human decision before work can continue), `todo` (待办), and `in-progress`
@@ -277,23 +280,27 @@ them on the board.
 | You want | Call | Result |
 | --- | --- | --- |
 | begin work | `start_task` | 待办 → 进行中 (no-op if already there) |
-| resume after the user confirmed | `start_task` with `userConfirmed: true` | 待确认 → 进行中 |
+| apply the user's confirmation | `confirm_task` with `userConfirmed: true` | 待确认 → 待办; the optional `comment` records the user's answer |
 | ask for a decision | `request_confirmation` with `question` | 待办/进行中 → 待确认, the question recorded as a comment |
 | finish delivered work | `complete_task` | 进行中 → deleted |
 
 `confirm` is never a "done, please review/sign off" state, and completed work
 is deleted rather than parked somewhere; finished work never enters 待确认.
 Waiting in 待确认 does not lock the task: while it waits, its comments can be
-read, added, and deleted, and its title/description/priority can be edited
-(the agent may need to analyse the comments). Only the user's confirmation lets
-it leave, via `start_task` with `userConfirmed: true`; without that flag the
-call is an error.
+read and added, and its title/description/priority can be edited (the agent may
+need to analyse the comments). Only the user's confirmation lets it leave, via
+`confirm_task` with `userConfirmed: true`; the task returns to 待办, and
+`start_task` enters work again. `start_task` no longer takes `userConfirmed`:
+a 待确认 task is rejected with an error pointing at `confirm_task`, and a
+legacy `userConfirmed` argument returns a migration error.
 
 For example: `request_confirmation` with
-`{"project":"stock","taskId":"TASK-1","question":"Which date should we launch on?"}`,
-then after the user answers, `start_task` with
-`{"taskId":"TASK-1","userConfirmed":true}`, and when the work is delivered,
-`complete_task` with `{"taskId":"TASK-1","summary":"Shipped the launch post"}`.
+`{"project":"stock","taskId":"202612230001","question":"Which date should we launch on?"}`,
+then after the user answers, `confirm_task` with
+`{"taskId":"202612230001","userConfirmed":true,"comment":"Launch on the 20th"}`,
+then `start_task` with `{"taskId":"202612230001"}` to resume work, and when the
+work is delivered, `complete_task` with
+`{"taskId":"202612230001","summary":"Shipped the launch post"}`.
 
 Invalid input and missing tasks come back as MCP tool results with
 `isError: true`, not as protocol errors, so an agent can read and correct them.
@@ -308,7 +315,7 @@ Optional intro notes stay above the first column.
 ## Awaiting Confirmation
 
 ### Confirm the launch date
-- id: `TASK-1`
+- id: `202612230001`
 - priority: high
 - created: 2026-12-08T05:36:07.859Z
 - updated: 2026-12-08T05:36:07.859Z
@@ -318,7 +325,7 @@ Waiting on a human decision before work can continue.
 ## To Do
 
 ### Write the launch post
-- id: `TASK-2`
+- id: `202612230002`
 - priority: high
 - created: 2026-12-08T05:37:26.785Z
 - updated: 2026-12-08T05:37:26.785Z
@@ -337,10 +344,25 @@ Short post for the changelog.
 Column headings are authoritative: `## Awaiting Confirmation`, `## To Do`, and
 `## In Progress` (aliases such as `Confirm`, `Needs confirmation`, `Todo`,
 `Doing`, `WIP`, and `待确认` are accepted). New tasks default to To Do.
-IDs are `TASK-1`, `TASK-2`, … and restart at 1 for every board; a board
-without TASK ids is renumbered on its next write. `priority` is optional.
-Unknown metadata lines such as
+`priority` is optional. Unknown metadata lines such as
 `- estimate: 2d` are preserved.
+
+Task ids are twelve digits: the Beijing date (`YYYYMMDD`) followed by a
+four-digit daily serial, for example `202612230001`. The serial is shared by
+every project of the same user on this machine and is persisted outside the
+boards (`magpie-task-board/numbering.json` in Magpie's config, or
+`~/.config/magpie/magpie-task-board/numbering.json` for the standalone CLI;
+set `TASKBOARD_NUMBERING_FILE` to override it). It is issued under a lock,
+so the page, the standalone board, HTTP MCP, stdio MCP, and the CLI never hand
+out the same number; deleting a task, emptying a board, or restarting a service
+does not reuse one. At 9999 ids in a Beijing day new tasks are refused until
+the next day. A day that starts before the stored one (a clock moved backwards)
+or a damaged counter file is an error, never a silent restart at 0001.
+
+Boards written by older versions keep their `TASK-n` ids, which stay valid and
+are read and written unchanged; new and legacy ids coexist on one board. A
+board without any id line still has its tasks numbered `TASK-n` on the next
+write.
 
 A legacy `## Done` / `## Completed` section is not a column: the one-time board
 migration (at service start and when a project is added) deletes that section
@@ -349,6 +371,13 @@ and its tasks, then rewrites the file with the three columns.
 Comments are list items under `#### Comments`, with an ISO timestamp in bold
 after the dash. The board UI and MCP server write this canonical form; files
 you edit by hand are parsed leniently and normalized on the next write.
+
+Descriptions and comments also render `![alt](src)` images in preview.
+`https://` and `http://` sources load directly from that host, and a relative
+source such as `![alt](images/shot.png)` reads a file below the task's project
+folder through the authenticated board API. PNG, JPEG, GIF, WebP and SVG are
+served with their sniffed type; absolute paths, `..` escapes, symlinks leaving
+the project and non-image files are rejected.
 
 ## HTTP API
 
@@ -360,6 +389,7 @@ The UI is served by the same Node process and uses this JSON API:
 | `POST` | `/api/projects/add` | `{ directory, name? }` register a folder |
 | `POST` | `/api/projects/remove` | `{ project }` unregister a folder (keeps `TaskBoard.md`) |
 | `GET` | `/api/board?project=<id>` | Board grouped into columns (`all=1` merges every project) |
+| `GET` | `/api/projects/image?project=<id>&path=<relative>` | Project image bytes (PNG/JPEG/GIF/WebP/SVG), token-protected |
 | `POST` | `/api/tasks?project=<id>` | Create a task |
 | `PATCH` | `/api/tasks/:taskId?project=<id>` | Update a task |
 | `DELETE` | `/api/tasks/:taskId?project=<id>` | Delete a task |
@@ -378,7 +408,7 @@ there is no authentication, so do not expose it to an untrusted network.
 ## Development
 
 ```sh
-bun test        # parser, store, projects, MCP stdio, HTTP API
+bun test        # parser, numbering, store, projects, MCP stdio, HTTP API
 bun run typecheck
 bun run build   # regenerate dist/mcp.mjs and dist/taskboard.mjs
 ```
