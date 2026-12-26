@@ -196,6 +196,10 @@ completes. If the model emits malformed JSON or names a tool outside the
 allowed set, the text is returned as ordinary assistant text with
 `finish_reason: "stop"`.
 
+The tool rules are placed both before and after the flattened conversation.
+The closing reminder restates the JSON contract and requires tool calls for
+reporting/advise tools, since long advisor transcripts bury leading rules.
+
 ## Behaviour and limits
 
 - **Stateless transcript.** Every OpenAI request is flattened into one
@@ -222,6 +226,26 @@ allowed set, the text is returned as ordinary assistant text with
   unknown-tool JSON is treated as plain text.
 - **Cancellation.** Aborting an in-flight request sends a `stop` invocation to
   the hub and closes the WebSocket.
+
+## Upstream capability evidence and limits
+
+This table separates observed behavior from flags that only suggest upstream
+features. Evidence comes from this plugin's Chathub request path and free
+consumer MSA accounts; it is not an exhaustive audit of Microsoft's backend,
+and availability can vary by account, rollout, locale, and request shape.
+
+| Evidence level | Capability | Notes |
+|---|---|---|
+| Verified working | Text chat and streaming | Through this plugin |
+| Verified working | Image input | `UploadFile` + `ImageFile` annotations; single and multiple images |
+| Verified working | Prompt-injected tool calls | `src/tools.mjs` translates model JSON to OpenAI `tool_calls`; not a native Chathub frame |
+| Verified working | 10-minute turn cap | `deepleo_networking_timeout_10minutes_canmore` |
+| Observed | Code interpreter / sandbox | An 8000-number prompt returned `sandbox://mnt/data/integers_1_to_8000.txt`; the plugin returns text only and does not resolve file cards or attachments |
+| Verified unavailable in a live test | Web search | A live `m365-copilot/auto` request asking for current web news returned `live web search is currently unavailable`. The accumulator also skips `InternalSearchQuery`, `InternalSearchResult`, `SearchQuery`, `SemanticSerp`, `Suggestion`, `ConfirmationCard`, and related messages, so citations and search metadata are not exposed |
+| Flags / meters only, not proof of availability | Search, image generation, memory, enterprise connectors | `optionsSets` contains search flags (`enable_search_result_progress_messages`, `search_result_progress_messages_with_search_queries`), image-generation flags (`enterprise_flux_image`, `flux_v3_image_gen_*`), memory flags (`enable_inferred_memory_read`, `update_memory_plugin`), and enterprise connector/toolbox flags |
+| Flags / meters only, not proof of availability | UsageStatus quotas | Meters include `CostQuota` (charged), `TotalTurnUsage` (not charged in the free flow), `ReasoningModelTurnUsage`, `VisionRealTime` 300, `ImageGeneration` 15, and `DeepResearch` 1; a meter is a quota clue, not proof the path is usable through this plugin |
+| Not wired by this plugin | Image generation output, deep research mode, realtime vision, non-image file upload | Model `modalities.output` is text-only; no request paths exist for these features |
+| Not exposed by this plugin | Memory API | Memory flags exist and probes saw hidden `MemoryUpdate` messages, but there is no dedicated memory API |
 
 ## Multiple accounts
 
